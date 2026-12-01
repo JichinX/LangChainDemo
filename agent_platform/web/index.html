@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#102a2f" />
+    <title>Agent Control Room</title>
+    <link rel="stylesheet" href="/static/app.css" />
+    <script type="module" src="/static/app.js"></script>
+  </head>
+  <body>
+    <div class="ambient ambient-one"></div>
+    <div class="ambient ambient-two"></div>
+
+    <header class="topbar">
+      <a class="brand" href="/ui" aria-label="Agent Control Room">
+        <span class="brand-mark" aria-hidden="true">
+          <span></span><span></span><span></span>
+        </span>
+        <span>
+          <strong>Agent Control Room</strong>
+          <small>LangGraph 可恢复智能体工作台</small>
+        </span>
+      </a>
+      <nav class="top-actions" aria-label="辅助链接">
+        <span id="runtime-pill" class="runtime-pill">正在连接运行时</span>
+        <a href="/docs" target="_blank" rel="noreferrer">API 文档 ↗</a>
+      </nav>
+    </header>
+
+    <main class="app-shell">
+      <aside class="control-panel">
+        <section class="panel-section">
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">NEW RUN</p>
+              <h1>启动一个智能体任务</h1>
+            </div>
+            <span class="step-chip">01</span>
+          </div>
+
+          <label class="field">
+            <span>场景</span>
+            <select id="scenario-select" aria-label="选择智能体场景"></select>
+          </label>
+
+          <label class="field">
+            <span>任务目标</span>
+            <textarea id="task-input" rows="4" placeholder="描述希望智能体完成的任务"></textarea>
+          </label>
+
+          <label class="field">
+            <span>
+              场景输入
+              <small>JSON</small>
+            </span>
+            <textarea
+              id="inputs-json"
+              class="code-input"
+              rows="13"
+              spellcheck="false"
+              placeholder="{}"
+            ></textarea>
+          </label>
+
+          <div class="inline-field">
+            <label class="field compact">
+              <span>最大执行步数</span>
+              <input id="max-steps" type="number" min="2" max="50" value="16" />
+            </label>
+            <button id="start-run" class="button primary start-button" type="button">
+              启动智能体
+              <span aria-hidden="true">→</span>
+            </button>
+          </div>
+        </section>
+
+        <section class="panel-section recent-section">
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">RECENT</p>
+              <h2>最近运行</h2>
+            </div>
+            <button id="refresh-runs" class="icon-button" type="button" title="刷新运行列表">
+              ↻
+            </button>
+          </div>
+          <div id="run-list" class="run-list">
+            <p class="muted">暂无运行记录</p>
+          </div>
+        </section>
+      </aside>
+
+      <section class="workspace">
+        <div id="empty-state" class="empty-state">
+          <div class="empty-orbit" aria-hidden="true">
+            <span class="orbit orbit-one"></span>
+            <span class="orbit orbit-two"></span>
+            <span class="core"></span>
+          </div>
+          <p class="eyebrow">READY</p>
+          <h2>选择一个场景，观察智能体如何思考与行动</h2>
+          <p>
+            运行状态、节点轨迹、人工审批、最终产物和检查点将在这里实时展开。
+          </p>
+        </div>
+
+        <div id="run-panel" class="run-panel" hidden>
+          <section class="run-hero">
+            <div class="run-identity">
+              <div class="run-title-row">
+                <span id="run-scenario" class="scenario-label">场景</span>
+                <span id="run-status" class="status-badge">运行中</span>
+              </div>
+              <h2 id="run-task">任务</h2>
+              <div class="run-meta">
+                <code id="run-id">run-id</code>
+                <span id="run-updated">刚刚更新</span>
+              </div>
+            </div>
+            <div class="run-actions">
+              <button id="refresh-run" class="button ghost" type="button">刷新</button>
+              <button id="cancel-run" class="button danger" type="button">取消运行</button>
+            </div>
+          </section>
+
+          <section class="progress-card">
+            <div class="progress-copy">
+              <span>执行进度</span>
+              <strong id="progress-label">0%</strong>
+            </div>
+            <div class="progress-track" aria-label="执行进度">
+              <span id="progress-bar"></span>
+            </div>
+          </section>
+
+          <section id="approval-card" class="approval-card" hidden>
+            <div class="approval-heading">
+              <div>
+                <p class="eyebrow">HUMAN CHECKPOINT</p>
+                <h3 id="approval-title">需要人工审批</h3>
+              </div>
+              <span class="approval-pulse" aria-hidden="true"></span>
+            </div>
+            <p id="approval-summary" class="approval-summary"></p>
+            <details class="evidence-details">
+              <summary>查看审批上下文</summary>
+              <pre id="approval-payload"></pre>
+            </details>
+
+            <div class="approval-form">
+              <label class="field compact">
+                <span>审批角色</span>
+                <input id="role-input" placeholder="manager" />
+              </label>
+              <label class="field compact">
+                <span>审批人</span>
+                <input id="actor-input" value="reviewer" />
+              </label>
+              <label class="field compact full">
+                <span>审批意见</span>
+                <input id="comment-input" placeholder="可选，拒绝时建议说明原因" />
+              </label>
+              <label class="field compact full">
+                <span>
+                  状态修改
+                  <small>可选 JSON，例如 {"draft": "审核后的内容"}</small>
+                </span>
+                <textarea id="edits-json" class="code-input compact-code" rows="3">{}</textarea>
+              </label>
+            </div>
+
+            <div class="approval-actions">
+              <button id="approve-run" class="button primary" type="button">批准并继续</button>
+              <button id="reject-run" class="button secondary" type="button">拒绝</button>
+            </div>
+          </section>
+
+          <div class="result-grid">
+            <section class="content-card result-card">
+              <div class="card-heading">
+                <div>
+                  <p class="eyebrow">OUTPUT</p>
+                  <h3>智能体结果</h3>
+                </div>
+                <span id="result-state" class="mini-state">等待中</span>
+              </div>
+              <pre id="result-text" class="result-text">运行完成后将在这里显示结果。</pre>
+              <p id="error-text" class="error-box" hidden></p>
+            </section>
+
+            <section class="content-card">
+              <div class="card-heading">
+                <div>
+                  <p class="eyebrow">ARTIFACTS</p>
+                  <h3>产物</h3>
+                </div>
+                <span id="artifact-count" class="count-chip">0</span>
+              </div>
+              <div id="artifact-list" class="artifact-list">
+                <p class="muted">暂无产物</p>
+              </div>
+            </section>
+          </div>
+
+          <section class="content-card timeline-card">
+            <div class="card-heading">
+              <div>
+                <p class="eyebrow">TRACE</p>
+                <h3>执行轨迹</h3>
+              </div>
+              <span id="checkpoint-id" class="checkpoint-label">checkpoint —</span>
+            </div>
+            <ol id="event-list" class="event-list">
+              <li class="muted">等待节点事件</li>
+            </ol>
+          </section>
+
+          <details class="raw-state">
+            <summary>查看原始运行状态</summary>
+            <pre id="raw-state"></pre>
+          </details>
+        </div>
+      </section>
+    </main>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  </body>
+</html>

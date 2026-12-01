@@ -1,0 +1,47 @@
+# Test your FastAPI endpoints
+
+GET http://127.0.0.1:8000/
+Accept: application/json
+
+### Health
+GET http://127.0.0.1:8000/health
+
+### List scenarios
+GET http://127.0.0.1:8000/scenarios
+
+### Start a research run
+POST http://127.0.0.1:8000/runs
+Content-Type: application/json
+
+{
+  "scenario": "research",
+  "task": "调研 LangGraph 的断点续跑与人工审批机制",
+  "inputs": {
+    "questions": [
+      "Checkpointer 如何保存状态？",
+      "interrupt 如何恢复？"
+    ],
+    "sources": [
+      {
+        "title": "LangGraph docs",
+        "content": "Checkpointers save graph state by thread id and interrupts resume with Command."
+      }
+    ]
+  }
+}
+
+### Replace RUN_ID, then approve
+POST http://127.0.0.1:8000/runs/RUN_ID/resume
+Content-Type: application/json
+
+{
+  "approved": true,
+  "actor": "reviewer",
+  "comment": "批准",
+  "edits": {}
+}
+
+GET http://127.0.0.1:8000/hello/User
+Accept: application/json
+
+###
