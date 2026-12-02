@@ -44,12 +44,16 @@ class BlockingModel(ModelGateway):
     def __init__(self) -> None:
         self.started = asyncio.Event()
 
+    def bind_tools(self, tools):
+        return None
+
     async def generate(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
         fallback: str,
+        **kwargs,
     ) -> Generation:
         self.started.set()
         await asyncio.sleep(60)
@@ -520,6 +524,9 @@ async def run_evaluations(
             "execution_base_url": settings.model_base_url,
             "strict_model": settings.strict_model,
             "judge_pass_threshold": _JUDGE_PASS_THRESHOLD if judge_model else None,
+            "prompt_variant": settings.prompt_variant,
+            "fallback_model": settings.fallback_model,
+            "light_model": settings.light_model,
         },
         "summary": _summarize(results),
         "results": results,

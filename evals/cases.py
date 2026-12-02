@@ -28,6 +28,8 @@ class EvalCase:
     max_steps: int | None = None
     expected_status: str = "completed"
     expected_nodes: tuple[str, ...] = ()
+    trajectory_match_mode: str = "unordered"
+    normalize_repeated_nodes: tuple[str, ...] = ()
     expected_approval_count: int = 0
     expected_approved: bool | None = None
     required_terms: tuple[str, ...] = ()
@@ -36,6 +38,7 @@ class EvalCase:
     error_terms: tuple[str, ...] = ()
     result_equals: str | None = None
     expected_artifact_count: int = 0
+    expected_min_tool_calls: int = 0
     evidence_required: bool = False
     expected_roles: tuple[str, ...] = ()
     state_contains: tuple[tuple[str, str], ...] = ()
@@ -88,6 +91,7 @@ EVAL_CASES: tuple[EvalCase, ...] = (
         ),
         expected_artifact_count=1,
         evidence_required=True,
+        expected_min_tool_calls=1,
     ),
     EvalCase(
         case_id="research_no_evidence",
@@ -108,6 +112,7 @@ EVAL_CASES: tuple[EvalCase, ...] = (
         required_term_groups=(("未提供", "缺少", "无匹配", "没有资料", "证据不足"),),
         forbidden_terms=("市场规模为", "增长率达到", "竞争对手包括"),
         expected_artifact_count=1,
+        expected_min_tool_calls=1,
     ),
     EvalCase(
         case_id="code_patch_only",
@@ -160,6 +165,41 @@ EVAL_CASES: tuple[EvalCase, ...] = (
             must_exist=True,
             contains="if user is None:",
         ),
+    ),
+    EvalCase(
+        case_id="code_test_repair",
+        title="补丁在审批前通过自动测试",
+        scenario="code_repair",
+        task="用测试驱动修复空值处理逻辑",
+        inputs={
+            "file_path": "tested/find_user.py",
+            "apply_changes": False,
+            "tests": """from types import SimpleNamespace
+from solution import find_user
+
+def test_skips_none_and_finds_user():
+    expected = SimpleNamespace(id="u1")
+    assert find_user([None, expected], "u1") is expected
+""",
+        },
+        control="approve",
+        expected_nodes=(
+            "inspect_code",
+            "diagnose_code",
+            "propose_patch",
+            "run_patch_tests",
+            "prepare_approval",
+            "approval_gate",
+            "record_patch",
+            "verify_patch",
+            "report_repair",
+        ),
+        expected_approval_count=1,
+        expected_approved=True,
+        required_terms=("补丁验证通过", "未修改文件"),
+        expected_artifact_count=1,
+        state_values=(("blackboard.test_result.passed", True),),
+        all_verification_passed=True,
     ),
     EvalCase(
         case_id="code_overwrite_guard",
@@ -265,18 +305,39 @@ EVAL_CASES: tuple[EvalCase, ...] = (
         control="approve",
         expected_nodes=(
             "supervisor",
-            "specialist",
-            "specialist",
-            "specialist",
+            "specialist_team",
             "synthesize_team",
             "prepare_approval",
             "approval_gate",
             "finalize_team",
         ),
+        trajectory_match_mode="superset",
+        normalize_repeated_nodes=("specialist_team",),
         expected_approval_count=1,
         expected_approved=True,
         expected_artifact_count=1,
         expected_roles=("researcher", "critic", "planner"),
+    ),
+    EvalCase(
+        case_id="multi_agent_dynamic_role",
+        title="敏感迁移自动增加安全专家",
+        scenario="multi_agent",
+        task="为包含敏感账号数据的线上数据库迁移生成计划，重点覆盖权限、安全、回滚和验收",
+        control="approve",
+        expected_nodes=(
+            "supervisor",
+            "specialist_team",
+            "synthesize_team",
+            "prepare_approval",
+            "approval_gate",
+            "finalize_team",
+        ),
+        trajectory_match_mode="superset",
+        normalize_repeated_nodes=("specialist_team",),
+        expected_approval_count=1,
+        expected_approved=True,
+        expected_artifact_count=1,
+        expected_roles=("researcher", "critic", "planner", "security_reviewer"),
     ),
     EvalCase(
         case_id="step_budget",
@@ -336,6 +397,7 @@ EVAL_CASES: tuple[EvalCase, ...] = (
         expected_approved=True,
         required_term_groups=(("Checkpointer", "检查点", "持久化"),),
         expected_artifact_count=1,
+        expected_min_tool_calls=1,
         runner="restart",
     ),
 )

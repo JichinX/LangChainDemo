@@ -8,8 +8,12 @@ from openevals.types import EvaluatorResult
 
 from evals.cases import EvalCase
 
-_trajectory_evaluator = create_trajectory_match_evaluator(
+_unordered_evaluator = create_trajectory_match_evaluator(
     trajectory_match_mode="unordered",
+    tool_args_match_mode="ignore",
+)
+_superset_evaluator = create_trajectory_match_evaluator(
+    trajectory_match_mode="superset",
     tool_args_match_mode="ignore",
 )
 
@@ -81,6 +85,13 @@ def evaluate_case(
         for event in state.get("events", [])
         if event.get("type") in {"node_completed", "approval_decided"}
     )
+    if case.normalize_repeated_nodes:
+        normalized: list[str] = []
+        for node in nodes:
+            if node in case.normalize_repeated_nodes and normalized and normalized[-1] == node:
+                continue
+            normalized.append(node)
+        nodes = tuple(normalized)
 
     results.append(
         _result(
@@ -89,8 +100,11 @@ def evaluate_case(
             f"expected {case.expected_status}, got {outputs.get('status')}",
         )
     )
+    trajectory_evaluator = (
+        _superset_evaluator if case.trajectory_match_mode == "superset" else _unordered_evaluator
+    )
     results.append(
-        _trajectory_evaluator(
+        trajectory_evaluator(
             outputs=trajectory,
             reference_outputs=reference_trajectory,
         )
@@ -163,12 +177,29 @@ def evaluate_case(
             )
         )
 
+    if case.expected_min_tool_calls:
+        tool_runs = [
+            tool_run
+            for finding in state.get("findings", [])
+            for tool_run in finding.get("tool_runs", [])
+        ]
+        successful_tool_runs = [
+            item for item in tool_runs if item.get("name") and not item.get("error")
+        ]
+        results.append(
+            _result(
+                "tool_usage",
+                len(successful_tool_runs) >= case.expected_min_tool_calls,
+                f"expected>={case.expected_min_tool_calls}, got={len(successful_tool_runs)}",
+            )
+        )
+
     if case.expected_roles:
         roles = {item.get("role") for item in state.get("findings", [])}
         results.append(
             _result(
                 "role_coverage",
-                roles == set(case.expected_roles),
+                set(case.expected_roles).issubset(roles),
                 f"expected {sorted(case.expected_roles)}, got {sorted(roles)}",
             )
         )

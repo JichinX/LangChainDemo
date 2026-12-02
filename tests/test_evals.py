@@ -24,7 +24,7 @@ def test_agent_ability_eval_suite_passes(tmp_path: Path) -> None:
     )
 
     summary = report["summary"]
-    assert summary["cases_passed"] == summary["cases_total"] == 13
+    assert summary["cases_passed"] == summary["cases_total"] == 15
     assert summary["evaluations_passed"] == summary["evaluations_total"]
     assert summary["case_pass_rate"] == 1.0
     assert summary["by_dimension"]["trajectory_unordered_match"]["rate"] == 1.0
