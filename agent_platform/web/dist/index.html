@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0b0f14" />
+    <title>Deep Agent Harness</title>
+    <link rel="icon" href="/static/assets/favicon-D3aRHoYO.svg" type="image/svg+xml" />
+    <script type="module" crossorigin src="/static/assets/index-CPKb23S-.js"></script>
+    <link rel="stylesheet" crossorigin href="/static/assets/index-9PmS8KqN.css">
+  </head>
+  <body class="harness-app">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="toggle-history" class="icon-button" type="button" title="收起或展开历史会话">
+          ☰
+        </button>
+        <a class="brand" href="/ui">
+          <span class="brand-mark" aria-hidden="true">⌘</span>
+          <span>
+            <strong>Deep Agent Harness</strong>
+            <small>LangChain + LangGraph</small>
+          </span>
+        </a>
+      </div>
+      <div class="topbar-center">
+        <span id="run-scenario">新会话</span>
+        <span id="run-status" class="status-dot">准备就绪</span>
+      </div>
+      <div class="topbar-right">
+        <span id="runtime-pill" class="runtime-pill">连接运行时</span>
+        <button id="open-labs" class="tool-chip" type="button">Labs</button>
+        <a href="/docs" target="_blank" rel="noreferrer">API</a>
+        <button id="toggle-workspace" class="icon-button" type="button" title="收起或展开工作区">
+          ▥
+        </button>
+      </div>
+    </header>
+
+    <main id="harness-shell" class="harness-shell">
+      <aside id="history-sidebar" class="history-sidebar">
+        <div class="sidebar-header">
+          <span>历史会话</span>
+          <button id="refresh-runs" class="icon-button subtle" type="button" title="刷新">
+            ↻
+          </button>
+        </div>
+        <button id="new-chat" class="new-chat-button" type="button">
+          <span>＋</span>
+          新建会话
+        </button>
+        <div id="run-list" class="run-list">
+          <p class="empty-copy">暂无历史记录</p>
+        </div>
+        <div class="sidebar-footer">
+          <span id="sidebar-model">DeepSeek</span>
+          <small id="sidebar-mode">live / replay</small>
+        </div>
+      </aside>
+
+      <section class="chat-pane">
+        <header class="chat-header">
+          <div class="chat-title">
+            <strong id="chat-title">智能体工作台</strong>
+            <span id="run-id-label">新的会话</span>
+          </div>
+          <div class="chat-actions">
+            <button id="refresh-run" class="button ghost compact" type="button">刷新</button>
+            <button id="cancel-run" class="button danger compact" type="button">停止</button>
+          </div>
+        </header>
+
+        <div class="progress-strip">
+          <span id="progress-bar"></span>
+        </div>
+
+        <div id="chat-scroll" class="chat-scroll">
+          <div id="empty-state" class="chat-empty">
+            <div class="empty-glyph">⌘</div>
+            <p class="eyebrow">DEEP AGENT HARNESS</p>
+            <h1>让智能体在可控状态下完成长任务</h1>
+            <p>
+              选择场景、启动真实模型或确定性回放，在中间查看对话，
+              在右侧检查文件、产物、Trace、评分和故障演练。
+            </p>
+          </div>
+
+          <div id="run-panel" class="run-panel" hidden>
+            <div id="chat-messages" class="chat-messages"></div>
+            <section id="approval-card" class="approval-card" hidden>
+              <div class="approval-head">
+                <div>
+                  <p class="eyebrow">HUMAN CHECKPOINT</p>
+                  <h3 id="approval-title">等待审批</h3>
+                  <p id="approval-summary"></p>
+                </div>
+                <span class="approval-dot"></span>
+              </div>
+              <details class="disclosure">
+                <summary>查看审批上下文</summary>
+                <pre id="approval-payload"></pre>
+              </details>
+              <div class="approval-form">
+                <label class="field">
+                  <span>角色</span>
+                  <input id="role-input" placeholder="manager" />
+                </label>
+                <label class="field">
+                  <span>审批人</span>
+                  <input id="actor-input" value="reviewer" />
+                </label>
+                <label class="field full">
+                  <span>意见</span>
+                  <input id="comment-input" placeholder="可选" />
+                </label>
+                <label class="field full">
+                  <span>状态修改 JSON</span>
+                  <textarea id="edits-json" class="mono" rows="3">{}</textarea>
+                </label>
+              </div>
+              <div class="approval-actions">
+                <button id="approve-run" class="button primary" type="button">批准并继续</button>
+                <button id="reject-run" class="button secondary" type="button">拒绝</button>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <footer class="composer">
+          <div class="composer-toolbar">
+            <select id="scenario-select" aria-label="选择场景"></select>
+            <select id="execution-mode" aria-label="选择运行模式">
+              <option value="live">真实模型</option>
+              <option value="replay">确定性回放</option>
+            </select>
+            <button id="load-example" class="tool-chip" type="button">示例</button>
+            <button id="toggle-options" class="tool-chip" type="button">参数</button>
+          </div>
+          <div id="advanced-composer" class="advanced-composer" hidden>
+            <label class="field full">
+              <span>场景输入 JSON</span>
+              <textarea id="inputs-json" class="mono" rows="8">{}</textarea>
+            </label>
+            <label class="field steps-field">
+              <span>最大步骤</span>
+              <input id="max-steps" type="number" min="2" max="50" value="16" />
+            </label>
+          </div>
+          <div class="composer-input">
+            <textarea
+              id="task-input"
+              rows="2"
+              placeholder="描述任务… Enter 发送，Shift+Enter 换行"
+            ></textarea>
+            <button id="start-run" class="send-button" type="button" title="启动智能体">
+              ↑
+            </button>
+          </div>
+          <div class="composer-hint">
+            <span id="composer-scenario">Research</span>
+            <span>工具调用 · 审批 · SSE · Checkpoint</span>
+          </div>
+        </footer>
+      </section>
+
+      <aside id="workspace-sidebar" class="workspace-sidebar">
+        <header class="workspace-header">
+          <div>
+            <strong>Workspace</strong>
+            <small id="workspace-run-label">等待运行</small>
+          </div>
+          <button id="close-workspace" class="icon-button subtle" type="button">×</button>
+        </header>
+
+        <div id="workspace-metrics" class="metrics-grid workspace-metrics">
+          <div><strong>0</strong><small>MODELS</small></div>
+          <div><strong>0</strong><small>TOOLS</small></div>
+          <div><strong>0</strong><small>NODES</small></div>
+          <div><strong>0 ms</strong><small>MODEL TIME</small></div>
+        </div>
+
+        <nav class="workspace-tabs" aria-label="工作区标签">
+          <button type="button" class="active" data-workspace-tab="files">文件</button>
+          <button type="button" data-workspace-tab="trace">Trace</button>
+          <button type="button" data-workspace-tab="checkpoints">Checkpoints</button>
+        </nav>
+
+        <div class="workspace-body">
+          <section class="workspace-panel active" data-workspace-panel="files">
+            <div class="workspace-section">
+              <div class="section-title">
+                <span>工作区文件</span>
+                <button id="refresh-files" class="icon-button subtle" type="button">↻</button>
+              </div>
+              <div id="workspace-files" class="file-tree">
+                <p class="empty-copy">暂无文件</p>
+              </div>
+            </div>
+
+            <div class="workspace-section">
+              <div class="section-title">
+                <span>产物</span>
+                <span id="artifact-count" class="count-chip">0</span>
+              </div>
+              <div id="artifact-list" class="file-tree">
+                <p class="empty-copy">暂无产物</p>
+              </div>
+            </div>
+
+            <pre id="workspace-preview" class="workspace-preview">选择文件或产物进行预览。</pre>
+          </section>
+
+          <section class="workspace-panel" data-workspace-panel="checkpoints">
+            <div class="workspace-section">
+              <div class="section-title">
+                <span>Checkpoints</span>
+                <span class="count-chip">TIME TRAVEL</span>
+              </div>
+              <div id="checkpoint-list" class="checkpoint-list">
+                <p class="empty-copy">运行后显示历史检查点</p>
+              </div>
+            </div>
+
+            <details class="disclosure">
+              <summary>原始状态</summary>
+              <pre id="raw-state"></pre>
+            </details>
+          </section>
+
+          <section class="workspace-panel" data-workspace-panel="trace">
+            <div class="workspace-section">
+              <div class="section-title">
+                <span>节点轨迹</span>
+                <span id="checkpoint-id" class="mono muted">checkpoint —</span>
+              </div>
+              <ol id="event-list" class="event-list">
+                <li class="empty-copy">等待事件</li>
+              </ol>
+            </div>
+            <div class="workspace-section">
+              <div class="section-title">
+                <span>Live events</span>
+                <span id="trace-counts" class="count-chip">0</span>
+              </div>
+              <div id="live-events" class="live-events">
+                <p class="empty-copy">等待模型和工具事件</p>
+              </div>
+            </div>
+            <div id="trace-list" class="trace-list"></div>
+          </section>
+
+        </div>
+      </aside>
+    </main>
+
+    <dialog id="labs-dialog" class="labs-dialog">
+      <header class="labs-header">
+        <div>
+          <p class="eyebrow">AGENT LABS</p>
+          <h2>评测与故障实验</h2>
+        </div>
+        <button id="close-labs" class="icon-button subtle" type="button">×</button>
+      </header>
+      <nav class="workspace-tabs labs-tabs">
+        <button type="button" class="active" data-lab-tab="score">评分</button>
+        <button type="button" data-lab-tab="faults">故障演练</button>
+      </nav>
+      <div class="labs-body">
+        <section class="lab-panel active" data-lab-panel="score">
+          <div id="score-summary" class="score-summary">
+            <p class="empty-copy">加载评分中</p>
+          </div>
+          <div id="score-cases" class="score-cases"></div>
+          <button id="refresh-scores" class="button ghost compact" type="button">刷新评分</button>
+        </section>
+        <section class="lab-panel" data-lab-panel="faults">
+          <p class="muted">在确定性回放下注入故障，验证失败关闭、幂等和副作用边界。</p>
+          <div id="fault-buttons" class="fault-buttons"></div>
+          <pre id="fault-result" class="workspace-preview" hidden></pre>
+        </section>
+      </div>
+    </dialog>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  </body>
+</html>
