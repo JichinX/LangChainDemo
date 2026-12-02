@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import time
 from pathlib import Path
 
@@ -12,6 +14,7 @@ from agent_platform.config import Settings
 from agent_platform.domain import RunConflictError
 from agent_platform.model import Generation, ModelGateway
 from agent_platform.runtime.service import AgentPlatform
+from agent_platform.scenarios.multi_agent import SupervisorDecision
 
 
 def settings_for(tmp_path: Path) -> Settings:
@@ -153,6 +156,97 @@ def test_restart_recovers_waiting_run(tmp_path: Path) -> None:
     asyncio.run(second_process(run_id))
 
 
+def test_checkpoint_fork_starts_new_thread_from_selected_state(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        platform = AgentPlatform(settings_for(tmp_path))
+        await platform.start()
+        try:
+            run = await platform.start_run(
+                scenario="research",
+                task="fork me",
+                execution_mode="replay",
+                inputs={
+                    "sources": [
+                        {
+                            "title": "source",
+                            "content": "checkpoint state can be forked",
+                        }
+                    ]
+                },
+            )
+            source_id = run["run_id"]
+            await platform.wait_for_run(source_id)
+            history = await platform.history(source_id)
+            checkpoint = next(item for item in history if "approval_gate" in item["next"])
+
+            forked = await platform.fork_run(
+                source_id,
+                checkpoint_id=checkpoint["checkpoint_id"],
+            )
+            forked_id = forked["run_id"]
+            assert forked_id != source_id
+            await platform.wait_for_run(forked_id)
+            detail = await platform.get_run(forked_id)
+            assert detail["status"] == "awaiting_approval"
+            assert detail["metadata"]["forked_from"] == source_id
+            assert detail["metadata"]["forked_checkpoint"] == checkpoint["checkpoint_id"]
+        finally:
+            await platform.stop()
+
+    asyncio.run(scenario())
+
+
+def test_long_term_memory_persists_across_threads_and_restart(tmp_path: Path) -> None:
+    settings = settings_for(tmp_path)
+
+    async def first_process() -> None:
+        platform = AgentPlatform(settings)
+        await platform.start()
+        try:
+            run = await platform.start_run(
+                scenario="research",
+                task="remember this research result",
+                inputs={
+                    "user_id": "alice",
+                    "sources": [
+                        {
+                            "title": "source",
+                            "content": "checkpoint persists state",
+                        }
+                    ],
+                },
+            )
+            await platform.wait_for_run(run["run_id"])
+            await platform.resume_run(run["run_id"], decision={"approved": True})
+            await platform.wait_for_run(run["run_id"])
+            memories = await platform.get_memory("alice")
+            assert any(item["key"] == "last_research" for item in memories)
+        finally:
+            await platform.stop()
+
+    async def second_process() -> None:
+        platform = AgentPlatform(settings)
+        await platform.start()
+        try:
+            memories = await platform.get_memory("alice")
+            assert any(item["key"] == "last_research" for item in memories)
+
+            run = await platform.start_run(
+                scenario="research",
+                task="use remembered context",
+                inputs={"user_id": "alice", "sources": []},
+            )
+            await platform.wait_for_run(run["run_id"])
+            waiting = await platform.get_run(run["run_id"])
+            keys = {item["key"] for item in waiting["state"]["blackboard"]["memory"]}
+            assert "last_research" in keys
+        finally:
+            await platform.stop()
+
+    asyncio.run(first_process())
+    asyncio.run(second_process())
+
+
 def test_restart_recovers_executing_run(tmp_path: Path) -> None:
     settings = settings_for(tmp_path)
 
@@ -160,12 +254,16 @@ def test_restart_recovers_executing_run(tmp_path: Path) -> None:
         def __init__(self) -> None:
             self.started = asyncio.Event()
 
+        def bind_tools(self, tools):
+            return None
+
         async def generate(
             self,
             *,
             system_prompt: str,
             user_prompt: str,
             fallback: str,
+            **kwargs,
         ) -> Generation:
             self.started.set()
             await asyncio.sleep(60)
@@ -384,6 +482,122 @@ def test_high_value_requires_each_approval_role(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+def test_supervisor_dynamically_adds_specialist_role(tmp_path: Path) -> None:
+    class DynamicSupervisorModel(ModelGateway):
+        def __init__(self) -> None:
+            pass
+
+        def bind_tools(self, tools):
+            return None
+
+        async def generate(
+            self,
+            *,
+            system_prompt: str,
+            user_prompt: str,
+            fallback: str,
+            **kwargs,
+        ) -> Generation:
+            return Generation(text=fallback, source="test_specialist")
+
+        async def generate_structured(
+            self,
+            *,
+            schema,
+            system_prompt: str,
+            user_prompt: str,
+            fallback,
+            **kwargs,
+        ):
+            decision = SupervisorDecision(
+                roles=["researcher", "critic", "planner", "security_reviewer"],
+                rationale="The migration requires an explicit security review.",
+            )
+            return decision, Generation(
+                text=decision.model_dump_json(),
+                source="test_supervisor",
+            )
+
+    async def scenario() -> None:
+        platform = AgentPlatform(
+            settings_for(tmp_path),
+            model=DynamicSupervisorModel(),
+        )
+        await platform.start()
+        try:
+            run = await platform.start_run(
+                scenario="multi_agent",
+                task="迁移涉及敏感账号数据",
+            )
+            run_id = run["run_id"]
+            await platform.wait_for_run(run_id)
+            waiting = await platform.get_run(run_id)
+            assert waiting["status"] == "awaiting_approval"
+            assert (
+                waiting["state"]["blackboard"]["supervisor"]["generation"]["source"]
+                == "test_supervisor"
+            )
+            roles = {item["role"] for item in waiting["state"]["findings"]}
+            assert roles == {
+                "researcher",
+                "critic",
+                "planner",
+                "security_reviewer",
+            }
+        finally:
+            await platform.stop()
+
+    asyncio.run(scenario())
+
+
+def test_model_node_uses_retry_policy(tmp_path: Path) -> None:
+    class FlakyModel(ModelGateway):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def bind_tools(self, tools):
+            return None
+
+        async def generate(
+            self,
+            *,
+            system_prompt: str,
+            user_prompt: str,
+            fallback: str,
+            **kwargs,
+        ) -> Generation:
+            self.calls += 1
+            if self.calls == 1:
+                raise TimeoutError("transient model timeout")
+            return Generation(text=fallback, source="retry_success")
+
+    async def scenario() -> None:
+        model = FlakyModel()
+        platform = AgentPlatform(settings_for(tmp_path), model=model)
+        await platform.start()
+        try:
+            run = await platform.start_run(
+                scenario="research",
+                task="retry model node",
+                inputs={
+                    "sources": [
+                        {
+                            "title": "source",
+                            "content": "checkpoint can resume",
+                        }
+                    ]
+                },
+            )
+            await platform.wait_for_run(run["run_id"])
+            detail = await platform.get_run(run["run_id"])
+            assert detail["status"] == "awaiting_approval"
+            assert model.calls >= 2
+        finally:
+            await platform.stop()
+
+    asyncio.run(scenario())
+
+
 def test_code_repair_writes_and_verifies_patch(tmp_path: Path) -> None:
     async def scenario() -> None:
         platform = AgentPlatform(settings_for(tmp_path))
@@ -403,6 +617,76 @@ def test_code_repair_writes_and_verifies_patch(tmp_path: Path) -> None:
             assert completed["status"] == "completed"
             assert "if user is None:" in target.read_text(encoding="utf-8")
             assert completed["state"]["verification"][0]["passed"] is True
+        finally:
+            await platform.stop()
+
+    asyncio.run(scenario())
+
+
+def test_code_repair_retries_after_test_failure(tmp_path: Path) -> None:
+    fixed_code = """def find_user(users, target):
+    for user in users:
+        if user is None:
+            continue
+        if user.id == target:
+            return user
+    return None
+"""
+    broken_but_valid = '"""Temporary invalid repair."""\n' + fixed_code.replace(
+        "if user is None:\n            continue",
+        "if user is None:\n            return target",
+    )
+
+    class RetryModel(ModelGateway):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def bind_tools(self, tools):
+            return None
+
+        async def generate(
+            self,
+            *,
+            system_prompt: str,
+            user_prompt: str,
+            fallback: str,
+            **kwargs,
+        ) -> Generation:
+            self.calls += 1
+            if "测试失败反馈" in user_prompt:
+                return Generation(text=fixed_code, source="test_retry")
+            return Generation(text=broken_but_valid, source="test_initial")
+
+    async def scenario() -> None:
+        model = RetryModel()
+        platform = AgentPlatform(settings_for(tmp_path), model=model)
+        await platform.start()
+        try:
+            run = await platform.start_run(
+                scenario="code_repair",
+                task="retry after failing tests",
+                inputs={
+                    "file_path": "retry.py",
+                    "apply_changes": False,
+                    "tests": """from types import SimpleNamespace
+from solution import find_user
+
+def test_skips_none_and_finds_user():
+    expected = SimpleNamespace(id="u1")
+    assert find_user([None, expected], "u1") is expected
+""",
+                },
+            )
+            run_id = run["run_id"]
+            await platform.wait_for_run(run_id)
+            waiting = await platform.get_run(run_id)
+            assert waiting["status"] == "awaiting_approval"
+            assert waiting["state"]["blackboard"]["repair_attempts"] == 1
+            assert waiting["state"]["blackboard"]["test_result"]["passed"] is True
+            assert model.calls >= 2
+            await platform.resume_run(run_id, decision={"approved": True})
+            await platform.wait_for_run(run_id)
+            assert (await platform.get_run(run_id))["status"] == "completed"
         finally:
             await platform.stop()
 
@@ -443,7 +727,7 @@ def test_code_repair_resume_is_idempotent_after_write(tmp_path: Path) -> None:
             """def find_user(users, target):
     for user in users:
         if user is None:
-            return target
+            continue
         if user.id == target:
             return user
     return None
@@ -595,29 +879,247 @@ def test_api_lifecycle(tmp_path: Path) -> None:
 
 
 def test_frontend_and_runtime_info(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "example.py").write_text("VALUE = 42\n", encoding="utf-8")
     platform = AgentPlatform(settings_for(tmp_path))
     app = create_app(platform)
     with TestClient(app) as client:
         root = client.get("/")
         assert root.status_code == 200
-        assert "Agent Control Room" in root.text
+        assert "Deep Agent Harness" in root.text
 
         page = client.get("/ui")
         assert page.status_code == 200
-        assert "启动一个智能体任务" in page.text
-        assert "/static/app.js" in page.text
+        assert "历史会话" in page.text
+        assert 'id="chat-messages"' in page.text
+        assert 'id="workspace-sidebar"' in page.text
+        assert 'id="load-example"' in page.text
+        assert 'id="labs-dialog"' in page.text
+        assert 'data-workspace-tab="trace"' in page.text
+        assert "/static/assets/" in page.text
 
-        stylesheet = client.get("/static/app.css")
+        stylesheet_path = re.search(r'href="(/static/assets/[^"]+\.css)"', page.text)
+        script_path = re.search(r'src="(/static/assets/[^"]+\.js)"', page.text)
+        assert stylesheet_path is not None
+        assert script_path is not None
+
+        stylesheet = client.get(stylesheet_path.group(1))
         assert stylesheet.status_code == 200
-        assert ".approval-card" in stylesheet.text
+        assert ".harness-shell" in stylesheet.text
+        assert ".workspace-sidebar" in stylesheet.text
 
-        script = client.get("/static/app.js")
+        script = client.get(script_path.group(1))
         assert script.status_code == 200
-        assert "submitApproval" in script.text
+        assert "/runs/" in script.text
+        assert "/events" in script.text
+        assert "history-collapsed" in script.text
 
         runtime = client.get("/runtime")
         assert runtime.status_code == 200
         body = runtime.json()
         assert body["model"] == "unused"
         assert body["llm_enabled"] is False
+        assert body["long_term_memory"] is True
         assert "api_key" not in body
+        assert client.get("/memory/unknown-user").json() == []
+
+        evaluation = client.get("/evals/latest").json()
+        assert evaluation["available"] is True
+        assert evaluation["summary"]["cases_total"] >= 15
+
+        files = client.get("/workspace/files").json()
+        assert files[0]["path"] == "example.py"
+        preview = client.get("/workspace/file", params={"path": "example.py"}).json()
+        assert preview["content"] == "VALUE = 42\n"
+        assert (
+            client.get(
+                "/workspace/file",
+                params={"path": "../secret.txt"},
+            ).status_code
+            == 422
+        )
+
+
+def test_replay_mode_never_calls_configured_live_model(tmp_path: Path) -> None:
+    key_file = tmp_path / "key"
+    key_file.write_text("test-key-not-used", encoding="utf-8")
+    settings = Settings(
+        checkpoint_path=tmp_path / "checkpoints.sqlite",
+        workspace_root=tmp_path / "workspace",
+        memory_path=tmp_path / "memory.sqlite",
+        openai_model="unused-replay-model",
+        use_llm=True,
+        strict_model=True,
+        model_base_url="https://example.invalid",
+        model_api_key_file=key_file,
+    )
+
+    async def scenario() -> None:
+        platform = AgentPlatform(settings)
+        await platform.start()
+        try:
+            run = await platform.start_run(
+                scenario="research",
+                task="replay mode",
+                inputs={
+                    "sources": [
+                        {
+                            "title": "source",
+                            "content": "checkpoint can resume execution",
+                        }
+                    ]
+                },
+                execution_mode="replay",
+            )
+            await platform.wait_for_run(run["run_id"])
+            waiting = await platform.get_run(run["run_id"])
+            assert waiting["status"] == "awaiting_approval"
+            assert waiting["state"]["blackboard"]["generation"]["source"] == "offline_fallback"
+            assert waiting["state"]["blackboard"]["generation"]["prompt_version"] == "v1"
+        finally:
+            await platform.stop()
+
+    asyncio.run(scenario())
+
+
+def test_sse_run_events(tmp_path: Path) -> None:
+    platform = AgentPlatform(settings_for(tmp_path))
+    app = create_app(platform)
+    with TestClient(app) as client:
+        response = client.post(
+            "/runs",
+            json={
+                "scenario": "approval",
+                "task": "stream approval state",
+                "inputs": {"amount": 100},
+            },
+        )
+        run_id = response.json()["run_id"]
+
+        with client.stream("GET", f"/runs/{run_id}/events") as stream:
+            assert stream.status_code == 200
+            assert stream.headers["content-type"].startswith("text/event-stream")
+            payload = None
+            for line in stream.iter_lines():
+                if not line.startswith("data: "):
+                    continue
+                candidate = json.loads(line.removeprefix("data: "))
+                if candidate.get("kind") != "trace":
+                    payload = candidate
+                    break
+            assert payload is not None
+            assert payload["run_id"] == run_id
+            assert payload["status"] in {
+                "queued",
+                "running",
+                "awaiting_approval",
+                "completed",
+            }
+
+
+def test_sse_replays_recent_trace_events_to_late_subscribers(tmp_path: Path) -> None:
+    platform = AgentPlatform(settings_for(tmp_path))
+    app = create_app(platform)
+    with TestClient(app) as client:
+        response = client.post(
+            "/runs",
+            json={
+                "scenario": "research",
+                "task": "late trace subscriber",
+                "execution_mode": "replay",
+                "inputs": {
+                    "sources": [
+                        {
+                            "title": "source",
+                            "content": "checkpoint can resume execution",
+                        }
+                    ]
+                },
+            },
+        )
+        run_id = response.json()["run_id"]
+        for _ in range(80):
+            detail = client.get(f"/runs/{run_id}").json()
+            if detail["status"] == "awaiting_approval":
+                break
+            time.sleep(0.025)
+
+        trace_events: list[str] = []
+        with client.stream("GET", f"/runs/{run_id}/events") as stream:
+            for line in stream.iter_lines():
+                if not line.startswith("data: "):
+                    continue
+                payload = json.loads(line.removeprefix("data: "))
+                if payload.get("kind") == "trace":
+                    trace_events.append(payload["event"])
+
+        assert "model_start" in trace_events
+        assert "model_end" in trace_events
+        assert "tool_start" in trace_events
+        assert "tool_end" in trace_events
+
+
+def test_trace_endpoint_exposes_tools_and_model_calls(tmp_path: Path) -> None:
+    platform = AgentPlatform(settings_for(tmp_path))
+    app = create_app(platform)
+    with TestClient(app) as client:
+        response = client.post(
+            "/runs",
+            json={
+                "scenario": "research",
+                "task": "trace replay research",
+                "execution_mode": "replay",
+                "inputs": {
+                    "sources": [
+                        {
+                            "title": "source",
+                            "content": "checkpoint can resume execution",
+                        }
+                    ]
+                },
+            },
+        )
+        run_id = response.json()["run_id"]
+        for _ in range(60):
+            detail = client.get(f"/runs/{run_id}").json()
+            if detail["status"] == "awaiting_approval":
+                break
+            time.sleep(0.025)
+
+        trace = client.get(f"/runs/{run_id}/trace").json()
+        assert trace["run_id"] == run_id
+        assert trace["counts"]["nodes"] >= 4
+        assert trace["counts"]["model_calls"] >= 1
+        assert trace["counts"]["tool_calls"] >= 1
+        assert trace["tools"][0]["name"] == "search_corpus"
+        assert trace["metrics"]["model_calls"] >= 1
+        assert trace["metrics"]["tool_calls"] >= 1
+        assert trace["events"]
+        assert any(event.get("event") == "tool_start" for event in trace["events"])
+
+
+def test_fault_lab_executes_controlled_failures(tmp_path: Path) -> None:
+    platform = AgentPlatform(settings_for(tmp_path))
+    app = create_app(platform)
+    with TestClient(app) as client:
+        faults = client.get("/faults").json()
+        assert {item["name"] for item in faults} == {
+            "model_timeout",
+            "tool_error",
+            "budget_exhausted",
+            "duplicate_resume",
+            "file_modified",
+        }
+
+        for name in (
+            "model_timeout",
+            "tool_error",
+            "budget_exhausted",
+            "duplicate_resume",
+            "file_modified",
+        ):
+            response = client.post(f"/faults/{name}", json={})
+            assert response.status_code == 200
+            result = response.json()
+            assert result["passed"] is True, (name, result)

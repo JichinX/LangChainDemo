@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import difflib
 import os
 import re
 import tempfile
 from pathlib import Path
 
-from langchain_core.tools import tool
+from langchain_core.tools import BaseTool, tool
+
+from agent_platform.execution import inject_fault_once
 
 _QUERY_ALIASES: dict[str, tuple[str, ...]] = {
     "断点": ("checkpoint", "恢复"),
@@ -16,9 +19,11 @@ _QUERY_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
-@tool
-def search_corpus(query: str, sources: list[dict[str, str]]) -> list[dict[str, str]]:
-    """Search user-provided documents with a small deterministic lexical score."""
+def search_sources(
+    query: str,
+    sources: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    """Search source documents with a small deterministic lexical score."""
 
     terms: set[str] = set()
     for token in re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]{2,}", query.casefold()):
@@ -51,6 +56,31 @@ def search_corpus(query: str, sources: list[dict[str, str]]) -> list[dict[str, s
             )
     ranked.sort(key=lambda item: item[0], reverse=True)
     return [item for _, item in ranked[:5]]
+
+
+@tool
+def search_corpus(query: str, sources: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Search user-provided documents with a small deterministic lexical score."""
+
+    return search_sources(query, sources)
+
+
+def create_context_search_tool(
+    sources: list[dict[str, str]],
+) -> BaseTool:
+    """Create a tool bound to the current request's source corpus."""
+
+    @tool("search_corpus")
+    async def context_search(query: str) -> list[dict[str, str]]:
+        """Search the documents supplied for the current user task."""
+
+        from agent_platform.retriever import build_corpus_retriever, retrieve_matches
+
+        inject_fault_once("tool_error")
+        retriever = build_corpus_retriever(sources)
+        return await asyncio.to_thread(retrieve_matches, retriever, query)
+
+    return context_search
 
 
 @tool

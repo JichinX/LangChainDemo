@@ -7,6 +7,7 @@ from typing import Any
 
 from langgraph.graph import END, START, StateGraph
 
+from agent_platform.code_tests import run_python_tests
 from agent_platform.domain import AgentState
 from agent_platform.runtime.nodes import (
     approval_gate,
@@ -36,7 +37,11 @@ def _extract_code(text: str) -> str:
 
 def _fallback_revision(code: str) -> str:
     revised = code.replace("== None", "is None").replace("!= None", "is not None")
-    return revised
+    return re.sub(
+        r"(if\s+\w+\s+is None:\s*\n)\s+return target",
+        r"\1            continue",
+        revised,
+    )
 
 
 class CodeRepairScenario(Scenario):
@@ -110,22 +115,36 @@ class CodeRepairScenario(Scenario):
                 }
             }
 
-        @dependencies.node("propose_patch", 0.5)
-        async def propose_patch(state: AgentState) -> dict[str, Any]:
+        async def generate_candidate(
+            state: AgentState,
+            *,
+            test_feedback: str = "",
+        ) -> dict[str, Any]:
             code = state["blackboard"]["original_code"]
             issue = state["blackboard"]["diagnosis"]["issue"]
             fallback = _fallback_revision(code)
             if state.get("approvals"):
                 feedback = state["approvals"][-1].get("comment", "")
                 issue = f"{issue}\n人工反馈：{feedback}"
+            if test_feedback:
+                issue = f"{issue}\n测试失败反馈：\n{test_feedback}"
 
-            generation = await dependencies.model.generate(
-                system_prompt=(
+            prompt = dependencies.prompts().select(
+                "code_repair.propose",
+                v1=(
                     "你是代码修复代理。只返回修复后的完整 Python 源码，不要解释，"
                     "不要引入与问题无关的重构，也不要有 Markdown 代码围栏。"
                 ),
+                v2=(
+                    "你是测试驱动的代码修复代理。输出完整 Python 源码，"
+                    "优先满足测试反馈并保持最小改动，不添加解释或代码围栏。"
+                ),
+            )
+            generation = await dependencies.model.generate(
+                system_prompt=prompt.text,
                 user_prompt=f"问题：{issue}\n源码：\n{code}",
                 fallback=fallback,
+                prompt_metadata=prompt.as_dict(),
             )
             proposed = _extract_code(generation.text)
             try:
@@ -165,6 +184,65 @@ class CodeRepairScenario(Scenario):
                 }
             }
 
+        @dependencies.node("propose_patch", 0.5)
+        async def propose_patch(state: AgentState) -> dict[str, Any]:
+            return await generate_candidate(state)
+
+        @dependencies.node("repair_patch", 0.6)
+        async def repair_patch(state: AgentState) -> dict[str, Any]:
+            attempts = int(state.get("blackboard", {}).get("repair_attempts", 0)) + 1
+            test_result = state.get("blackboard", {}).get("test_result", {})
+            update = await generate_candidate(
+                state,
+                test_feedback=str(test_result.get("output", "")),
+            )
+            update["blackboard"]["repair_attempts"] = attempts
+            return update
+
+        @dependencies.node("run_patch_tests", 0.6)
+        async def run_patch_tests(state: AgentState) -> dict[str, Any]:
+            tests = str(state.get("inputs", {}).get("tests") or "")
+            if not tests.strip():
+                raise ValueError("test-driven repair requires a tests string")
+            if len(tests) > 100_000:
+                raise ValueError("tests exceed the 100 KB practice limit")
+            test_result = await run_python_tests.ainvoke(
+                {
+                    "workspace_root": str(dependencies.settings.workspace_root),
+                    "run_id": state["run_id"],
+                    "code": state["blackboard"]["revised_code"],
+                    "tests": tests,
+                    "timeout_seconds": int(state.get("inputs", {}).get("test_timeout_seconds", 20)),
+                }
+            )
+            return {
+                "blackboard": {"test_result": test_result},
+                "verification": [
+                    {
+                        "name": "pytest",
+                        "passed": bool(test_result["passed"]),
+                        "output": str(test_result.get("output", ""))[-2_000:],
+                    }
+                ],
+            }
+
+        def test_cycle_branch(state: AgentState) -> str:
+            if not str(state.get("inputs", {}).get("tests") or "").strip():
+                return "skip_tests"
+            test_result = state.get("blackboard", {}).get("test_result", {})
+            if test_result.get("passed"):
+                return "tests_passed"
+            attempts = int(state.get("blackboard", {}).get("repair_attempts", 0))
+            max_attempts = int(state.get("inputs", {}).get("max_repair_attempts", 2))
+            return "retry" if attempts < max_attempts else "tests_failed"
+
+        def first_test_branch(state: AgentState) -> str:
+            return (
+                "run_tests"
+                if str(state.get("inputs", {}).get("tests") or "").strip()
+                else "skip_tests"
+            )
+
         prepare_approval = make_approval_preparer(
             kind="code_patch",
             title="代码补丁待审批",
@@ -175,6 +253,7 @@ class CodeRepairScenario(Scenario):
                 "apply_changes": bool(state.get("inputs", {}).get("apply_changes")),
                 "workspace_root": str(dependencies.settings.workspace_root),
                 "generation": state["blackboard"].get("generation", {}),
+                "test_result": state["blackboard"].get("test_result"),
             },
             is_cancelled=dependencies.is_cancelled,
         )
@@ -295,7 +374,11 @@ class CodeRepairScenario(Scenario):
         @dependencies.node("report_repair", 1.0)
         async def report_repair(state: AgentState) -> dict[str, Any]:
             checks = state.get("verification", [])
-            passed = bool(checks) and all(item.get("passed") for item in checks)
+            non_test_checks = [item for item in checks if item.get("name") != "pytest"]
+            passed = bool(non_test_checks) and all(item.get("passed") for item in non_test_checks)
+            test_result = state.get("blackboard", {}).get("test_result")
+            if state.get("inputs", {}).get("tests"):
+                passed = passed and bool((test_result or {}).get("passed"))
             applied = bool(state.get("blackboard", {}).get("applied"))
             location = state.get("blackboard", {}).get("written_path")
             result = (
@@ -315,9 +398,31 @@ class CodeRepairScenario(Scenario):
                 "result": f"补丁未执行。审核意见：{comment or '无'}",
             }
 
+        @dependencies.node("test_repair_failed", 0.9)
+        async def test_repair_failed(state: AgentState) -> dict[str, Any]:
+            test_result = state.get("blackboard", {}).get("test_result", {})
+            return {
+                "status": "failed",
+                "error": "candidate patch did not pass tests",
+                "result": (
+                    "补丁在最大修复次数内仍未通过测试。\n"
+                    f"{str(test_result.get('output', ''))[-2_000:]}"
+                ),
+            }
+
         graph.add_node("inspect_code", inspect_code)
         graph.add_node("diagnose_code", diagnose_code)
-        graph.add_node("propose_patch", propose_patch)
+        graph.add_node(
+            "propose_patch",
+            propose_patch,
+            retry_policy=dependencies.model_retry_policy(),
+        )
+        graph.add_node(
+            "repair_patch",
+            repair_patch,
+            retry_policy=dependencies.model_retry_policy(),
+        )
+        graph.add_node("run_patch_tests", run_patch_tests)
         graph.add_node("prepare_approval", prepare_approval)
         graph.add_node("approval_gate", approval_gate)
         graph.add_node("record_patch", record_patch)
@@ -325,11 +430,29 @@ class CodeRepairScenario(Scenario):
         graph.add_node("verify_patch", verify_patch)
         graph.add_node("report_repair", report_repair)
         graph.add_node("reject_repair", reject_repair)
+        graph.add_node("test_repair_failed", test_repair_failed)
 
         graph.add_edge(START, "inspect_code")
         graph.add_edge("inspect_code", "diagnose_code")
         graph.add_edge("diagnose_code", "propose_patch")
-        graph.add_edge("propose_patch", "prepare_approval")
+        graph.add_conditional_edges(
+            "propose_patch",
+            first_test_branch,
+            {
+                "run_tests": "run_patch_tests",
+                "skip_tests": "prepare_approval",
+            },
+        )
+        graph.add_conditional_edges(
+            "run_patch_tests",
+            test_cycle_branch,
+            {
+                "tests_passed": "prepare_approval",
+                "retry": "repair_patch",
+                "tests_failed": "test_repair_failed",
+            },
+        )
+        graph.add_edge("repair_patch", "run_patch_tests")
         graph.add_edge("prepare_approval", "approval_gate")
         graph.add_conditional_edges(
             "approval_gate",
@@ -345,4 +468,5 @@ class CodeRepairScenario(Scenario):
         graph.add_edge("verify_patch", "report_repair")
         graph.add_edge("report_repair", END)
         graph.add_edge("reject_repair", END)
+        graph.add_edge("test_repair_failed", END)
         return graph

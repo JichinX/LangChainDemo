@@ -41,6 +41,8 @@ class AgentState(TypedDict, total=False):
     scenario: str
     task: str
     inputs: dict[str, Any]
+    execution_mode: str
+    fault_mode: str | None
     status: str
     step: Annotated[int, max_number]
     max_steps: int

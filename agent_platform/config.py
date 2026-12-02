@@ -25,6 +25,10 @@ class Settings:
     model_base_url: str | None = None
     model_api_key_file: Path | None = None
     strict_model: bool = False
+    memory_path: Path | None = None
+    fallback_model: str | None = None
+    light_model: str | None = None
+    prompt_variant: str = "v1"
 
     def __post_init__(self) -> None:
         if not 2 <= self.default_max_steps <= 50:
@@ -40,6 +44,9 @@ class Settings:
         ).expanduser()
         workspace_root = Path(
             os.getenv("AGENT_WORKSPACE", project_root / "data" / "workspace")
+        ).expanduser()
+        memory_path = Path(
+            os.getenv("AGENT_MEMORY_DB", project_root / "data" / "agent_memory.sqlite")
         ).expanduser()
         api_key_file = Path(
             os.getenv("AGENT_API_KEY_FILE", project_root / "deepseek_api_key")
@@ -61,6 +68,10 @@ class Settings:
                 os.getenv("OPENAI_BASE_URL", "https://api.deepseek.com"),
             ),
             model_api_key_file=api_key_file.resolve(),
+            memory_path=memory_path.resolve(),
+            fallback_model=os.getenv("AGENT_FALLBACK_MODEL") or None,
+            light_model=os.getenv("AGENT_LIGHT_MODEL") or None,
+            prompt_variant=os.getenv("AGENT_PROMPT_VARIANT", "v1"),
         )
 
     def load_model_api_key(self) -> str | None:
@@ -77,3 +88,5 @@ class Settings:
     def prepare_directories(self) -> None:
         self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         self.workspace_root.mkdir(parents=True, exist_ok=True)
+        if self.memory_path is not None:
+            self.memory_path.parent.mkdir(parents=True, exist_ok=True)
